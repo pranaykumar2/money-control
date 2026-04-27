@@ -18,7 +18,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 
 from config import (
     BOT_TOKEN, CHAT_ID,
-    POLL_INTERVAL_A, POLL_INTERVAL_B,
+    POLL_INTERVAL_A,
     DB_PATH, PURGE_DAYS,
 )
 from api.fetcher import fetch_latest_results, today
@@ -56,28 +56,9 @@ _scheduler: BackgroundScheduler | None = None
 # CORE PROCESSING
 # ═════════════════════════════════════════════════════════════════════════════
 
-def _has_changed(old: dict, new: dict) -> bool:
-    """Detect meaningful changes between stored and fresh data."""
-    # Compare LTP and change%
-    for field in ("ltp", "changeP"):
-        if old.get(field) != new.get(field):
-            return True
-
-    # Compare quarterData arrays (financial metrics)
-    old_qd = old.get("quarterData") or []
-    new_qd = new.get("quarterData") or []
-    if len(old_qd) != len(new_qd):
-        return True
-    for old_row, new_row in zip(old_qd, new_qd):
-        if old_row != new_row:
-            return True
-
-    return False
-
-
-def _build_fallback_text(data: dict, is_update: bool = False) -> str:
+def _build_fallback_text(data: dict) -> str:
     """Build a plain-text Telegram fallback when card rendering fails."""
-    prefix     = "UPDATED RESULT" if is_update else "NEW RESULT"
+    prefix     = "NEW RESULT"
     name       = data.get("stockName", "Unknown")
     table_hdr  = data.get("tableHeader", [])
     qtr        = table_hdr[0] if table_hdr else "N/A"
@@ -96,34 +77,29 @@ def _build_fallback_text(data: dict, is_update: bool = False) -> str:
     return f"<b>{prefix}</b>\n<b>{name}</b>\nQuarter: {qtr}\n{metric_str}"
 
 
-def _render_and_send(res: dict, is_update: bool, asset_id: str):
+def _render_and_send(res: dict, asset_id: str):
     """Render a card image and send it. Falls back to text if render fails."""
-    suffix   = "upd" if is_update else "new"
-    img_path = f"cache/card_{suffix}_{asset_id}.jpg"
+    img_path = f"cache/card_new_{asset_id}.jpg"
 
     try:
-        generate_result_card(res, is_update=is_update, output_path=img_path)
+        generate_result_card(res, output_path=img_path)
     except Exception as exc:
         logger.error(f"Card render failed for {asset_id}: {exc}")
         if sender:
-            sender.send_message(_build_fallback_text(res, is_update))
+            sender.send_message(_build_fallback_text(res))
         return
 
     if sender:
         ok = sender.send_photo(img_path)
         if not ok:
             logger.warning(f"Photo send failed for {asset_id}, sending text fallback.")
-            sender.send_message(_build_fallback_text(res, is_update))
+            sender.send_message(_build_fallback_text(res))
     else:
         logger.info(f"No Telegram sender — card saved to {img_path}")
 
 
-def _process_single(res: dict, check_updates: bool):
-    """
-    Handle one result dict.
-      check_updates=False → new-result pass (send if not seen before)
-      check_updates=True  → update-diff pass (send if metrics changed)
-    """
+def _process_single(res: dict):
+    """Handle one result dict. Sends if not seen before."""
     asset_id = res.get("scID")
     table_hdr = res.get("tableHeader", [])
     qtr       = table_hdr[0] if table_hdr else "N/A"
@@ -137,19 +113,9 @@ def _process_single(res: dict, check_updates: bool):
     old = store.get_result(asset_id, qtr, fetch_date=fetch_date)
 
     if old is None:
-        if check_updates:
-            return
         logger.info(f"  [NEW] {name} ({qtr})")
-        _render_and_send(res, is_update=False, asset_id=asset_id)
+        _render_and_send(res, asset_id=asset_id)
         store.save_result(asset_id, qtr, res, fetch_date=fetch_date)
-
-    else:
-        if not check_updates:
-            return
-        if _has_changed(old, res):
-            logger.info(f"  [UPDATED] {name} ({qtr})")
-            _render_and_send(res, is_update=True, asset_id=asset_id)
-            store.save_result(asset_id, qtr, res, fetch_date=fetch_date)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -166,20 +132,7 @@ def poll_new_results():
         return
     logger.info(f"API returned {len(results)} result(s).")
     for res in results:
-        _process_single(res, check_updates=False)
-
-
-def poll_updated_results():
-    """Fetch all results and diff against stored copies."""
-    logger.info("--- Checking for updated results ---")
-    try:
-        results = fetch_latest_results(limit=50, paginate=True)
-    except Exception as exc:
-        logger.error(f"Fetch failed: {exc}")
-        return
-    logger.info(f"API returned {len(results)} result(s) for diff check.")
-    for res in results:
-        _process_single(res, check_updates=True)
+        _process_single(res)
 
 
 def daily_purge():
@@ -220,8 +173,7 @@ def main():
     # ── Startup banner ────────────────────────────────────────────────────
     logger.info("=" * 56)
     logger.info("MC Screener Bot starting up")
-    logger.info(f"  Poll interval A (new):     {POLL_INTERVAL_A}s")
-    logger.info(f"  Poll interval B (updates): {POLL_INTERVAL_B}s")
+    logger.info(f"  Poll interval (new):       {POLL_INTERVAL_A}s")
     logger.info(f"  DB purge threshold:        {PURGE_DAYS} days")
     logger.info(f"  Records in DB:             {store.count()}")
     logger.info("=" * 56)
@@ -244,10 +196,6 @@ def main():
     _scheduler.add_job(
         poll_new_results, "interval",
         seconds=POLL_INTERVAL_A, max_instances=1, id="poll_new",
-    )
-    _scheduler.add_job(
-        poll_updated_results, "interval",
-        seconds=POLL_INTERVAL_B, max_instances=1, id="poll_updates",
     )
     _scheduler.add_job(
         daily_purge, "cron",

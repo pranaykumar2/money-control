@@ -45,7 +45,6 @@ CHAT_ID:   str = _require("CHAT_ID")
 
 # ── Polling intervals (seconds) ──────────────────────────────────────────────
 POLL_INTERVAL_A: int = _int_env("POLL_INTERVAL_A", default=300, minimum=30)
-POLL_INTERVAL_B: int = _int_env("POLL_INTERVAL_B", default=900, minimum=60)
 
 # ── Database ──────────────────────────────────────────────────────────────────
 DB_PATH: str   = os.getenv("DB_PATH", "results.db").strip()

@@ -183,7 +183,7 @@ def _hero_card(draw, x, y, w, h, bg, border, label, value, growth_val, fonts):
 
 # ── Main renderer ─────────────────────────────────────────────────────────────
 
-def generate_result_card(data, is_update=False, output_path="cache/result_card.jpg"):
+def generate_result_card(data, output_path="cache/result_card.jpg"):
 
     fonts = {
         "company":    _font(INTER_BLACK,    FS_COMPANY),
@@ -308,9 +308,9 @@ def generate_result_card(data, is_update=False, output_path="cache/result_card.j
     # ZONE 1 — HEADER
     # ═══════════════════════════════════════════════════════════════════════
 
-    b_txt = "UPDATED" if is_update else "NEW RESULT"
-    b_bg  = C_UPD_BG  if is_update else C_NEW_BG
-    b_fg  = C_UPD_TXT if is_update else C_NEW_TXT
+    b_txt = "NEW RESULT"
+    b_bg  = C_NEW_BG
+    b_fg  = C_NEW_TXT
     bw = _badge(draw, MARGIN, ACCENT_H + TOP_PAD, b_txt, b_bg, b_fg,
                 fonts["meta"], pad_h=27, pad_v=14, radius=12)
 

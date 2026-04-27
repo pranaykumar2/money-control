@@ -1,15 +1,15 @@
 """
-renderer/card.py  —  v6
+renderer/card.py  —  v7 (MoneyControl API)
 
-Changes from v5
----------------
-- Market Cap value enlarged to match hero card values (FS_HERO_VAL)
-- Table row headers (METRIC / CURRENT QTR / …) : Inter Black, true black
-- Table col labels (Revenue / Net Profit)       : same size + weight as row headers
-- Table data values                             : Inter Regular, normal weight
-- All table cells center-aligned
-- Info bar labels (PE RATIO / EPS / DECLARED)  : larger, Inter Black, true black
-- Info bar values                               : Inter Regular, normal weight
+Changes from v6
+----------------
+- Migrated from ET Screener API to MoneyControl Rapid Results API
+- Data extraction rewritten for new array-based response format
+- Table now shows 3 metrics: Revenue, Gross Profit, Net Profit
+- Info bar shows LTP, Change%, and Declared Date (PE/EPS/MarketCap removed)
+- Header shows LTP + Change badge instead of Market Cap
+- Quarter labels sourced from API's tableHeader field
+- Sector extracted from seoString path
 """
 
 import os
@@ -41,17 +41,17 @@ MARGIN = 108        # 1.5× from 72
 # ── Type scale  (all values 1.5× from v6 base) ───────────────────────────────
 FS_COMPANY    = 96    # company name                (Inter Black)
 FS_HERO_VAL   = 135   # Revenue / Net Profit value  (Inter Black)
-FS_MCAP_VAL   = 80    # Market Cap value in header  (Inter Black)
-FS_MCAP_LBL   = 39    # "MARKET CAP" label          (Inter Medium)
+FS_LTP_VAL    = 80    # LTP value in header         (Inter Black)
+FS_LTP_LBL    = 39    # "LTP" label                 (Inter Medium)
 FS_SECTION    = 56    # hero card labels REVENUE…   (Inter Bold)
 FS_META       = 30    # badge / quarter text        (Inter Medium)
-FS_SECTOR     = 36    # sector pill                 (Inter SemiBold) ← bigger
+FS_SECTOR     = 36    # sector pill                 (Inter SemiBold)
 FS_BADGE      = 72    # growth badges               (Inter SemiBold)
 
 FS_TBL_HDR    = 54    # row headers  METRIC / CURRENT QTR …   (Inter Black)
 FS_TBL_LBL    = 54    # col labels   Revenue / Net Profit      (Inter Black)
 FS_TBL_VAL    = 54    # data values                            (Inter Regular)
-FS_INFO_LBL   = 44    # PE RATIO / EPS / DECLARED              (Inter Black)
+FS_INFO_LBL   = 44    # LTP / CHANGE / DECLARED               (Inter Black)
 FS_INFO_VAL   = 60    # info bar values                        (Inter Regular)
 
 # ── Palette ───────────────────────────────────────────────────────────────────
@@ -64,7 +64,7 @@ C_ACCENT_R     = "#4338CA"
 C_BLACK        = "#0F172A"   # true black — headers, labels that must pop
 C_TEXT_700     = "#1E293B"   # current-qtr values
 C_TEXT_500     = "#475569"   # comparison values, meta
-C_TEXT_300     = "#94A3B8"   # muted (market cap label)
+C_TEXT_300     = "#94A3B8"   # muted (LTP label)
 
 C_RULE         = "#E2E8F0"
 C_TBL_HDR_BG   = "#F8FAFC"
@@ -98,52 +98,34 @@ def _tw(draw, text, font):
         return draw.textsize(text, font=font)[0]
 
 
-# Quarter-month mapping for computing the previous sequential quarter (QoQ)
-_QTR_PREV = {
-    "jan": ("Oct", -1), "feb": ("Nov", -1), "mar": ("Dec", -1),
-    "apr": ("Jan",  0), "may": ("Feb",  0), "jun": ("Mar",  0),
-    "jul": ("Apr",  0), "aug": ("May",  0), "sep": ("Jun",  0),
-    "oct": ("Jul",  0), "nov": ("Aug",  0), "dec": ("Sep",  0),
-}
-
-def _prev_qtr_name(active_qtr_name: str) -> str:
+def _parse_mc_value(val_str):
     """
-    Compute the previous sequential quarter name from the API's activeQuarterName.
-    E.g.  "Mar 26" → "Dec 25",  "Jun 26" → "Mar 26",  "Dec 26" → "Sep 26"
+    Parse a MoneyControl value string like '87,183' or '0.00' or '--' into
+    a display string suitable for the card. Returns the raw string for display
+    (with ₹ and Cr suffix) and the numeric value for growth colouring.
     """
-    parts = active_qtr_name.strip().split()
-    if len(parts) != 2:
-        return "Prev Qtr"
-    month_str, year_str = parts[0], parts[1]
-    lookup = _QTR_PREV.get(month_str.lower())
-    if not lookup:
-        return "Prev Qtr"
-    prev_month, year_delta = lookup
+    if val_str is None or str(val_str).strip() in ("", "--", "NA", "N/A"):
+        return "N/A", None
+    s = str(val_str).strip().replace(",", "")
     try:
-        prev_year = int(year_str) + year_delta
-        return f"{prev_month} {prev_year:02d}"
-    except ValueError:
-        return "Prev Qtr"
-
-
-def _fmt_crore(val):
-    if val is None or val in ("", "NA", "N/A"):
-        return "N/A"
-    try:
-        v = float(val)
+        v = float(s)
         sym = "\u20b9"
-        if v >= 100_000:
-            return f"{sym}{v / 100_000:.2f}L Cr"
-        return f"{sym}{v:,.2f} Cr"
-    except Exception:
-        return str(val)
+        if abs(v) >= 100_000:
+            return f"{sym}{v / 100_000:.2f}L Cr", v
+        if abs(v) >= 1:
+            # Re-display with commas for readability
+            return f"{sym}{v:,.2f} Cr", v
+        return f"{sym}{v:.2f} Cr", v
+    except (ValueError, TypeError):
+        return str(val_str), None
 
 
 def _fmt_growth(val):
-    if val is None or val in ("", "NA", "N/A"):
+    """Format a growth percentage for display with colour coding."""
+    if val is None or str(val).strip() in ("", "--", "NA", "N/A"):
         return "N/A", C_NEUTRAL_BG, C_NEUTRAL_TXT
     try:
-        v = float(val)
+        v = float(str(val).replace(",", ""))
         if v > 0:
             return f"+{v:.2f}% (YOY)", C_GREEN_BG, C_GREEN_TXT
         if v < 0:
@@ -206,8 +188,8 @@ def generate_result_card(data, is_update=False, output_path="cache/result_card.j
     fonts = {
         "company":    _font(INTER_BLACK,    FS_COMPANY),
         "hero_val":   _font(INTER_BLACK,    FS_HERO_VAL),
-        "mcap_val":   _font(INTER_BLACK,    FS_MCAP_VAL),   # ← Inter Black, same size as hero
-        "mcap_lbl":   _font(INTER_MEDIUM,   FS_MCAP_LBL),
+        "ltp_val":    _font(INTER_BLACK,    FS_LTP_VAL),
+        "ltp_lbl":    _font(INTER_MEDIUM,   FS_LTP_LBL),
         "section":    _font(INTER_BOLD,     FS_SECTION),
         "meta":       _font(INTER_MEDIUM,   FS_META),
         "sector":     _font(INTER_SEMIBOLD, FS_SECTOR),
@@ -222,49 +204,76 @@ def generate_result_card(data, is_update=False, output_path="cache/result_card.j
         "info_val":   _font(INTER_REGULAR,  FS_INFO_VAL),
     }
 
-    # ── Data extraction ───────────────────────────────────────────────────
-    asset_name  = str(data.get("assetName",           "Unknown Company"))
-    sector      = str(data.get("sectorName",          ""))
-    result_type = str(data.get("resultType",          ""))
-    qtr         = str(data.get("quarterName",         "N/A"))
+    # ── Data extraction (MoneyControl API format) ─────────────────────────
+    stock_name    = str(data.get("stockName",     "Unknown Company"))
+    sector        = str(data.get("sectorName",    ""))
+    financial_type = str(data.get("financialType", ""))
+    exchange      = str(data.get("exchange",      ""))
+    ltp           = str(data.get("ltp",           ""))
+    change_p      = data.get("changeP",           "")
+    seo_string    = str(data.get("seoString",     ""))
 
-    # Quarter labels for table headers (keep faithful to API values)
-    active_qtr_lbl = str(data.get("activeQuarterName",  "Current"))   # e.g. "Mar 26"
-    yoy_qtr_lbl    = str(data.get("previousQuarterName", "Prev Year"))  # e.g. "Mar 25" (same qtr last year)
-    qoq_qtr_lbl    = _prev_qtr_name(active_qtr_lbl)                    # e.g. "Dec 25" (prev sequential qtr)
+    # Table header from API: ["Q4 FY25-26", "Mar 26", "Mar 25", "Growth"]
+    table_header  = data.get("tableHeader", [])
+    qtr_label     = table_header[0] if len(table_header) > 0 else "N/A"
+    cur_qtr_lbl   = table_header[1] if len(table_header) > 1 else "Current"
+    prev_qtr_lbl  = table_header[2] if len(table_header) > 2 else "Prev Year"
 
-    sales_d = data.get("salesData")     or {}
-    np_d    = data.get("netProfitData") or {}
+    # Quarter data: [["Revenue","87,183","86,779","0.47"], ["Gross Profit",...], ["Net Profit",...]]
+    quarter_data  = data.get("quarterData", [])
 
-    s_val  = sales_d.get("activeQuarter");  s_gr   = sales_d.get("growth")
-    np_val = np_d.get("activeQuarter");     np_gr  = np_d.get("growth")
+    # Extract metrics from quarterData arrays
+    def _get_metric(idx):
+        """Get (label, current, previous, growth) from quarterData[idx]."""
+        if idx < len(quarter_data) and len(quarter_data[idx]) >= 4:
+            row = quarter_data[idx]
+            return row[0], row[1], row[2], row[3]
+        return "N/A", "N/A", "N/A", "N/A"
 
-    # QoQ (previous sequential quarter) — use TOP-LEVEL fields
-    # NOTE: salesData.previousQuarter is actually YoY (same quarter last year),
-    #       NOT the previous sequential quarter. The true QoQ value is the
-    #       top-level salesPreviousQuarter / profitPreviousQuarter field.
-    s_prev  = data.get("salesPreviousQuarter")
-    np_prev = data.get("profitPreviousQuarter")
+    rev_label,  rev_cur,  rev_prev,  rev_growth  = _get_metric(0)
+    gp_label,   gp_cur,   gp_prev,   gp_growth   = _get_metric(1)
+    np_label,   np_cur,   np_prev,   np_growth    = _get_metric(2)
 
-    # YoY (same quarter last year)
-    s_yoy  = data.get("salesLastYearQuarter")
-    np_yoy = data.get("profitLastYearQuarter")
-    mc     = data.get("marketCap")
-    pe     = data.get("pe")
-    eps    = data.get("eps")
-    mc_str = _fmt_crore(mc)
+    # Format values for hero cards
+    rev_display,  _ = _parse_mc_value(rev_cur)
+    np_display,   _ = _parse_mc_value(np_cur)
 
-    declared_ts  = data.get("declaredDate")
+    # LTP formatting
+    ltp_str = f"\u20b9{ltp}" if ltp else "N/A"
+
+    # Change % formatting
+    change_str = ""
+    change_bg  = C_NEUTRAL_BG
+    change_fg  = C_NEUTRAL_TXT
+    try:
+        cp = float(str(change_p).replace(",", ""))
+        if cp > 0:
+            change_str = f"+{cp:.2f}%"
+            change_bg  = C_GREEN_BG
+            change_fg  = C_GREEN_TXT
+        elif cp < 0:
+            change_str = f"{cp:.2f}%"
+            change_bg  = C_RED_BG
+            change_fg  = C_RED_TXT
+        else:
+            change_str = "0.00%"
+    except (ValueError, TypeError):
+        change_str = str(change_p) if change_p else "N/A"
+
+    # Declared date — parse "April 18, 2026" to "18 Apr 2026"
+    declared_raw = str(data.get("declaredDate", ""))
     declared_str = "N/A"
-    if declared_ts:
+    if declared_raw:
         try:
-            _IST = timezone(timedelta(hours=5, minutes=30))
-            declared_str = datetime.fromtimestamp(
-                declared_ts/1000, tz=_IST).strftime("%d %b %Y")
-        except Exception:
-            pass
+            dt = datetime.strptime(declared_raw, "%B %d, %Y")
+            declared_str = dt.strftime("%d %b %Y")
+        except (ValueError, TypeError):
+            declared_str = declared_raw  # Use as-is if parsing fails
 
-    # ── Layout geometry  (expanded height) ────────────────────────────────
+    # Exchange display
+    exchange_display = "NSE" if exchange == "N" else "BSE" if exchange == "B" else exchange
+
+    # ── Layout geometry  (expanded height for 3 table rows) ───────────────
     ACCENT_H = 12
     TOP_PAD  = 55
 
@@ -281,7 +290,7 @@ def generate_result_card(data, is_update=False, output_path="cache/result_card.j
     TBL_TOP   = HERO_BOT + 50
     ROW_H     = 145
     HDR_H     = 130
-    TBL_H     = HDR_H + ROW_H * 2 + 30
+    TBL_H     = HDR_H + ROW_H * 3 + 30   # 3 rows now (Revenue, Gross Profit, Net Profit)
     TBL_BOT   = TBL_TOP + TBL_H
 
     INFO_TOP  = TBL_BOT + 50
@@ -305,37 +314,60 @@ def generate_result_card(data, is_update=False, output_path="cache/result_card.j
     bw = _badge(draw, MARGIN, ACCENT_H + TOP_PAD, b_txt, b_bg, b_fg,
                 fonts["meta"], pad_h=27, pad_v=14, radius=12)
 
-    qtr_str  = qtr + (f"  ·  {result_type}" if result_type else "")
+    qtr_str  = qtr_label + (f"  ·  {financial_type}" if financial_type else "")
     badge_cy = ACCENT_H + TOP_PAD + STATUS_H // 2
     draw.text((MARGIN + bw + 30, badge_cy - FS_META // 2),
               qtr_str, font=fonts["meta"], fill=C_TEXT_500)
 
-    # Market Cap — right-aligned, vertically centred on company name row
-    mc_lbl_w  = _tw(draw, "MARKET CAP", fonts["mcap_lbl"])
-    mc_val_w  = _tw(draw, mc_str,       fonts["mcap_val"])
-    mc_blk_w  = max(mc_lbl_w, mc_val_w)
-    mc_blk_x  = W - MARGIN - mc_blk_w
-    mc_blk_h  = FS_MCAP_LBL + 9 + FS_MCAP_VAL
-    mc_blk_y  = NAME_Y + (FS_COMPANY - mc_blk_h) // 2
+    # LTP + Change — right-aligned, vertically centred on company name row
+    ltp_lbl_w  = _tw(draw, "LTP", fonts["ltp_lbl"])
+    ltp_val_w  = _tw(draw, ltp_str, fonts["ltp_val"])
+    ltp_blk_w  = max(ltp_lbl_w, ltp_val_w)
 
-    draw.text((mc_blk_x, mc_blk_y),
-              "MARKET CAP", font=fonts["mcap_lbl"], fill=C_TEXT_500)
-    draw.text((mc_blk_x, mc_blk_y + FS_MCAP_LBL + 9),
-              mc_str, font=fonts["mcap_val"], fill=C_BLACK)
+    # If we have a change badge, account for its width
+    change_badge_w = 0
+    if change_str:
+        change_badge_w = _tw(draw, change_str, fonts["ltp_lbl"]) + 40  # badge padding
+
+    total_rhs_w = ltp_blk_w + (24 + change_badge_w if change_str else 0)
+    ltp_blk_x   = W - MARGIN - total_rhs_w
+    ltp_blk_h   = FS_LTP_LBL + 9 + FS_LTP_VAL
+    ltp_blk_y   = NAME_Y + (FS_COMPANY - ltp_blk_h) // 2
+
+    draw.text((ltp_blk_x, ltp_blk_y),
+              "LTP", font=fonts["ltp_lbl"], fill=C_TEXT_500)
+    draw.text((ltp_blk_x, ltp_blk_y + FS_LTP_LBL + 9),
+              ltp_str, font=fonts["ltp_val"], fill=C_BLACK)
+
+    # Change badge next to LTP value
+    if change_str:
+        chg_badge_x = ltp_blk_x + ltp_val_w + 24
+        chg_badge_y = ltp_blk_y + FS_LTP_LBL + 9 + (FS_LTP_VAL - FS_LTP_LBL) // 2
+        _badge(draw, chg_badge_x, chg_badge_y, change_str, change_bg, change_fg,
+               fonts["ltp_lbl"], pad_h=18, pad_v=8, radius=10)
 
     # Company name
-    max_name_w = mc_blk_x - MARGIN - 48
-    name = asset_name
+    max_name_w = ltp_blk_x - MARGIN - 48
+    name = stock_name
     cf   = fonts["company"]
     while len(name) > 4 and _tw(draw, name, cf) > max_name_w:
         name = name[:-1]
-    if name != asset_name:
+    if name != stock_name:
         name = name.rstrip() + "\u2026"
     draw.text((MARGIN, NAME_Y), name, font=cf, fill=C_BLACK)
 
+    # Sector pill + Exchange badge
+    badge_x = MARGIN
     if sector:
-        _badge(draw, MARGIN, SECTOR_Y, sector, C_SECTOR_BG, C_SECTOR_TXT,
+        sw = _badge(draw, badge_x, SECTOR_Y, sector, C_SECTOR_BG, C_SECTOR_TXT,
                fonts["sector"], pad_h=30, pad_v=17, radius=36)
+        badge_x += sw + 18
+
+    if exchange_display:
+        ex_bg = "#DBEAFE" if exchange_display == "NSE" else "#FEF3C7"
+        ex_fg = "#1D4ED8" if exchange_display == "NSE" else "#B45309"
+        _badge(draw, badge_x, SECTOR_Y, exchange_display, ex_bg, ex_fg,
+               fonts["sector"], pad_h=24, pad_v=17, radius=36)
 
     # ═══════════════════════════════════════════════════════════════════════
     # ZONE 2 — HERO CARDS
@@ -344,12 +376,12 @@ def generate_result_card(data, is_update=False, output_path="cache/result_card.j
     hero_xs = [MARGIN, MARGIN + card_w + 24]
 
     _hero_card(draw, hero_xs[0], HERO_TOP, card_w, HERO_H,
-               C_REV_BG,  C_REV_BD,  "REVENUE",    _fmt_crore(s_val),  s_gr,  fonts)
+               C_REV_BG,  C_REV_BD,  "REVENUE",    rev_display,  rev_growth,  fonts)
     _hero_card(draw, hero_xs[1], HERO_TOP, card_w, HERO_H,
-               C_PROF_BG, C_PROF_BD, "NET PROFIT",  _fmt_crore(np_val), np_gr, fonts)
+               C_PROF_BG, C_PROF_BD, "NET PROFIT",  np_display,  np_growth, fonts)
 
     # ═══════════════════════════════════════════════════════════════════════
-    # ZONE 3 — COMPARISON TABLE (all cells center-aligned)
+    # ZONE 3 — COMPARISON TABLE (3 rows, all cells center-aligned)
     # ═══════════════════════════════════════════════════════════════════════
     TBL_W = W - MARGIN*2
 
@@ -359,10 +391,10 @@ def generate_result_card(data, is_update=False, output_path="cache/result_card.j
 
     # Column boundaries — store (left_x, width) pairs for centering
     c_props = [
-        (MARGIN,                         int(TBL_W*0.17)),
-        (MARGIN + int(TBL_W*0.17),       int(TBL_W*0.28)),
-        (MARGIN + int(TBL_W*0.45),       int(TBL_W*0.28)),
-        (MARGIN + int(TBL_W*0.73),       TBL_W - int(TBL_W*0.73)),
+        (MARGIN,                         int(TBL_W*0.20)),
+        (MARGIN + int(TBL_W*0.20),       int(TBL_W*0.25)),
+        (MARGIN + int(TBL_W*0.45),       int(TBL_W*0.25)),
+        (MARGIN + int(TBL_W*0.70),       TBL_W - int(TBL_W*0.70)),
     ]
 
     # Header row tint
@@ -371,7 +403,7 @@ def generate_result_card(data, is_update=False, output_path="cache/result_card.j
         radius=15, fill=C_TBL_HDR_BG)
 
     # Row headers — Inter Black, true black, centered in each column
-    hdr_texts = ["METRIC", active_qtr_lbl.upper(), f"{qoq_qtr_lbl.upper()} (QOQ)", f"{yoy_qtr_lbl.upper()} (YOY)"]
+    hdr_texts = ["METRIC", cur_qtr_lbl.upper(), prev_qtr_lbl.upper(), "GROWTH"]
     hdr_y = TBL_TOP + (HDR_H - FS_TBL_HDR) // 2
 
     for (cx, cw), hdr in zip(c_props, hdr_texts):
@@ -381,28 +413,54 @@ def generate_result_card(data, is_update=False, output_path="cache/result_card.j
     for (cx, _) in c_props[1:]:
         draw.line([(cx-1, TBL_TOP+12), (cx-1, TBL_BOT-12)], fill=C_TBL_SEP, width=1)
 
-    # Data rows
+    # Data rows — 3 metrics now
     rows = [
-        ("Revenue",    _fmt_crore(s_val),  _fmt_crore(s_prev), _fmt_crore(s_yoy)),
-        ("Net Profit", _fmt_crore(np_val), _fmt_crore(np_prev), _fmt_crore(np_yoy)),
+        (rev_label or "Revenue",      rev_cur,  rev_prev,  rev_growth),
+        (gp_label  or "Gross Profit", gp_cur,   gp_prev,   gp_growth),
+        (np_label  or "Net Profit",   np_cur,   np_prev,   np_growth),
     ]
-    for i, (lbl, cur, qoq, yoy) in enumerate(rows):
+    for i, (lbl, cur, prev, growth) in enumerate(rows):
         ry = TBL_TOP + HDR_H + i*ROW_H
         cell_y = ry + (ROW_H - FS_TBL_LBL) // 2
 
         if i > 0:
             draw.line([(MARGIN+18, ry), (MARGIN+TBL_W-18, ry)], fill=C_RULE, width=1)
 
-        # Col label (Revenue / Net Profit) — Inter Black, black, centered
+        # Col label (Revenue / Gross Profit / Net Profit) — Inter Black, black, centered
         _draw_centered(draw, lbl, fonts["tbl_lbl"], c_props[0][0], c_props[0][1],
                        cell_y, C_BLACK)
 
-        # Data values — Inter Regular, normal weight, centered, all black
-        for (cx, cw), val in zip(c_props[1:], [cur, qoq, yoy]):
-            _draw_centered(draw, val, fonts["tbl_val"], cx, cw, cell_y, C_BLACK)
+        # Current & Previous values — displayed as raw strings with ₹ prefix
+        cur_display = f"\u20b9{cur}" if cur and str(cur).strip() not in ("--", "N/A", "") else "N/A"
+        prev_display = f"\u20b9{prev}" if prev and str(prev).strip() not in ("--", "N/A", "") else "N/A"
+
+        # Growth — colour coded
+        growth_str = str(growth).strip() if growth else ""
+        if growth_str and growth_str not in ("--", "N/A", ""):
+            try:
+                gv = float(growth_str.replace(",", ""))
+                if gv > 0:
+                    growth_display = f"+{growth_str}%"
+                    g_color = C_GREEN_TXT
+                elif gv < 0:
+                    growth_display = f"{growth_str}%"
+                    g_color = C_RED_TXT
+                else:
+                    growth_display = f"{growth_str}%"
+                    g_color = C_NEUTRAL_TXT
+            except ValueError:
+                growth_display = growth_str
+                g_color = C_NEUTRAL_TXT
+        else:
+            growth_display = "--"
+            g_color = C_NEUTRAL_TXT
+
+        _draw_centered(draw, cur_display, fonts["tbl_val"], c_props[1][0], c_props[1][1], cell_y, C_BLACK)
+        _draw_centered(draw, prev_display, fonts["tbl_val"], c_props[2][0], c_props[2][1], cell_y, C_TEXT_500)
+        _draw_centered(draw, growth_display, fonts["tbl_val"], c_props[3][0], c_props[3][1], cell_y, g_color)
 
     # ═══════════════════════════════════════════════════════════════════════
-    # ZONE 4 — INFO BAR (PE · EPS · Declared)
+    # ZONE 4 — INFO BAR (LTP · Change% · Declared)
     # Labels: Inter Black, larger, true black
     # Values: Inter Regular, normal weight
     # Both centred within each segment
@@ -411,13 +469,11 @@ def generate_result_card(data, is_update=False, output_path="cache/result_card.j
         [MARGIN, INFO_TOP, MARGIN+TBL_W, INFO_BOT],
         radius=18, fill=C_CARD_BG, outline=C_CARD_BORDER, width=2)
 
-    seg_w    = TBL_W // 3
-    pe_disp  = str(pe)         if pe  not in (None, "", "NA") else "N/A"
-    eps_disp = f"\u20b9{eps}"  if eps not in (None, "", "NA") else "N/A"
+    seg_w = TBL_W // 3
 
     for i, (lbl, val) in enumerate([
-        ("PE RATIO",  pe_disp),
-        ("EPS",       eps_disp),
+        ("LTP",       ltp_str),
+        ("CHANGE",    change_str or "N/A"),
         ("DECLARED",  declared_str),
     ]):
         seg_x = MARGIN + seg_w * i
@@ -430,9 +486,14 @@ def generate_result_card(data, is_update=False, output_path="cache/result_card.j
                   lbl, font=fonts["info_lbl"], fill=C_BLACK)
 
         # Value — Inter Regular, normal, centred
+        # Use colour coding for CHANGE value
+        val_color = C_BLACK
+        if lbl == "CHANGE":
+            val_color = change_fg
+
         vw = _tw(draw, val, fonts["info_val"])
         draw.text((seg_x + (seg_w - vw) // 2, ty + FS_INFO_LBL + 28),
-                  val, font=fonts["info_val"], fill=C_BLACK)
+                  val, font=fonts["info_val"], fill=val_color)
 
         if i > 0:
             draw.line([(seg_x, INFO_TOP+21), (seg_x, INFO_BOT-21)],

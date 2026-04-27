@@ -5,23 +5,24 @@ Usage:
     python healthcheck.py
 
 Checks:
-    1. Font download / availability
-    2. ET Screener API reachability
-    3. Telegram bot token + chat ID validity
-    4. Card rendering (generates a sample card)
+    1. Font availability
+    2. MoneyControl API reachability
+    3. Card rendering (generates a sample card)
+    4. Telegram bot token + chat ID validity (optional)
     5. Telegram photo send (optional)
+
+NOTE: This script reads .env directly (not via config.py) so it can run
+even when BOT_TOKEN/CHAT_ID are not yet configured.
 """
 
 import os
 import sys
-import json
-import urllib.request
 from dotenv import load_dotenv
 
 load_dotenv()
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-CHAT_ID   = os.getenv("CHAT_ID", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+CHAT_ID   = os.getenv("CHAT_ID", "").strip()
 
 PASS = "\033[92m  PASS\033[0m"
 FAIL = "\033[91m  FAIL\033[0m"
@@ -31,78 +32,100 @@ SKIP = "\033[90m  SKIP\033[0m"
 
 def check_fonts():
     print("\n[1] Font files")
-    font_paths = ["assets/Inter-Regular.ttf", "assets/Inter-Bold.ttf"]
-    all_ok = True
-    for p in font_paths:
+    expected = ["Inter_18pt-Black.ttf", "Inter_18pt-Bold.ttf",
+                "Inter_18pt-Regular.ttf", "Inter_18pt-SemiBold.ttf",
+                "Inter_18pt-Medium.ttf"]
+    found = 0
+    for name in expected:
+        p = os.path.join("assets", name)
         if os.path.exists(p):
-            size = os.path.getsize(p)
-            print(f"{PASS}  {p} ({size:,} bytes)")
+            found += 1
+    if found == len(expected):
+        print(f"{PASS}  All {found} core Inter fonts found in assets/")
+    elif found > 0:
+        print(f"{WARN}  {found}/{len(expected)} core fonts found (some may be missing)")
+    else:
+        # Check for any Inter font at all
+        all_fonts = [f for f in os.listdir("assets") if f.startswith("Inter") and f.endswith(".ttf")]
+        if all_fonts:
+            print(f"{PASS}  {len(all_fonts)} Inter font file(s) found in assets/")
         else:
-            print(f"{WARN}  {p} not found — will be downloaded at runtime")
-            all_ok = False
-    return all_ok
+            print(f"{FAIL}  No Inter fonts found in assets/")
+            return False
+    return True
 
 
 def check_api():
-    print("\n[2] ET Screener API")
-    import datetime
+    print("\n[2] MoneyControl Rapid Results API")
     import httpx
 
-    now = datetime.datetime.now()
-    midnight = datetime.datetime(now.year, now.month, now.day, 0, 0, 0)
-    epoch_ms = int(midnight.timestamp() * 1000)
-
-    payload = {
-        "date": epoch_ms,
-        "filterType": "index",
-        "filterValue": [],
-        "apiType": "latest-results",
-        "pageSize": 1,
-        "pageNo": 1,
-    }
     headers = {
-        "User-Agent": "Mozilla/5.0",
-        "Content-Type": "application/json",
-        "Origin": "https://economictimes.indiatimes.com",
-        "Referer": "https://economictimes.indiatimes.com/",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://www.moneycontrol.com",
+        "Referer": "https://www.moneycontrol.com/",
+    }
+    params = {
+        "limit": 3,
+        "page": 1,
+        "type": "LR",
+        "subType": "yoy",
     }
     try:
         with httpx.Client(timeout=10) as client:
-            resp = client.post(
-                "https://etapi.indiatimes.com/et-screener/declared-companies",
+            resp = client.get(
+                "https://api.moneycontrol.com/mcapi/v1/earnings/rapid-results",
                 headers=headers,
-                json=payload,
+                params=params,
             )
             resp.raise_for_status()
             data = resp.json()
-            companies = data.get("declaredCompanies", [])
-            total     = data.get("pageSummary", {}).get("totalRecords", 0)
-            print(f"{PASS}  API reachable. Total records today: {total}")
-            if companies:
-                print(f"         First result: {companies[0].get('assetName')} ({companies[0].get('quarterName')})")
-            return True, companies[0] if companies else None
+
+            if data.get("success") != 1:
+                print(f"{FAIL}  API returned success={data.get('success')}")
+                return False, None
+
+            inner = data.get("data", {})
+            results = inner.get("list", [])
+            table_header = inner.get("tableHeader", [])
+            print(f"{PASS}  API reachable. Got {len(results)} result(s).")
+            if table_header:
+                print(f"         Table header: {table_header}")
+            if results and len(results[0]) > 1:
+                sc_id = results[0][6] if len(results[0]) > 6 else "N/A"
+                print(f"         First result: {results[0][1]} (scID: {sc_id})")
+
+            # Normalise first result for card test
+            sample = None
+            if results:
+                from api.fetcher import _normalize
+                sample = _normalize(results[0], table_header)
+            return True, sample
     except Exception as exc:
         print(f"{FAIL}  API error: {exc}")
         return False, None
 
 
-def check_card(sample_data: dict | None):
+def check_card(sample_data):
     print("\n[3] Card rendering")
     if sample_data is None:
         # Use a mock result if API returned nothing
         sample_data = {
-            "assetId": "TEST",
-            "assetName": "Healthcheck Test Company",
+            "stockName": "Healthcheck Test Company",
             "sectorName": "Technology",
-            "resultType": "Standalone",
-            "quarterName": "Q4-FY26",
-            "activeQuarterName": "Mar 26",
-            "previousQuarterName": "Mar 25",
-            "salesData": {"activeQuarter": 1234.56, "previousQuarter": 987.65, "growth": 25.0},
-            "netProfitData": {"activeQuarter": 234.56, "previousQuarter": 120.0, "growth": -5.3},
-            "marketCap": 45000.0,
-            "pe": 22.5,
-            "eps": 15.4,
+            "seoString": "/technology/testcompany/TST",
+            "financialType": "Consolidated",
+            "exchange": "N",
+            "ltp": "1,234.50",
+            "changeP": "2.45",
+            "scID": "TST",
+            "declaredDate": "April 18, 2026",
+            "tableHeader": ["Q4 FY25-26", "Mar 26", "Mar 25", "Growth"],
+            "quarterData": [
+                ["Revenue", "1,234", "987", "25"],
+                ["Gross Profit", "456", "321", "42"],
+                ["Net Profit", "234", "120", "-5.3"],
+            ],
         }
         print(f"{WARN}  No live API data; using mock data for render test.")
 
@@ -110,16 +133,20 @@ def check_card(sample_data: dict | None):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from renderer.card import generate_result_card
         os.makedirs("cache", exist_ok=True)
-        path = generate_result_card(sample_data, is_update=False, output_path="cache/healthcheck_card.jpg")
+        path = generate_result_card(
+            sample_data, is_update=False, output_path="cache/healthcheck_card.jpg",
+        )
         size = os.path.getsize(path)
         print(f"{PASS}  Card rendered: {path} ({size:,} bytes)")
         return path
     except Exception as exc:
         print(f"{FAIL}  Card rendering failed: {exc}")
+        import traceback
+        traceback.print_exc()
         return None
 
 
-def check_telegram(card_path: str | None):
+def check_telegram(card_path):
     print("\n[4] Telegram connectivity")
     if not BOT_TOKEN:
         print(f"{SKIP}  BOT_TOKEN not set in .env")
@@ -146,7 +173,11 @@ def check_telegram(card_path: str | None):
             with open(card_path, "rb") as f:
                 resp2 = httpx.post(
                     f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-                    data={"chat_id": CHAT_ID, "caption": "<b>Healthcheck OK</b> — ET Screener Bot is ready.", "parse_mode": "HTML"},
+                    data={
+                        "chat_id": CHAT_ID,
+                        "caption": "<b>Healthcheck OK</b> — MC Screener Bot is ready.",
+                        "parse_mode": "HTML",
+                    },
                     files={"photo": ("healthcheck.jpg", f, "image/jpeg")},
                     timeout=20,
                 )
@@ -162,14 +193,29 @@ def check_telegram(card_path: str | None):
         return False
 
 
+def check_db():
+    print("\n[5] Database")
+    try:
+        from db.store import Store
+        db_path = os.getenv("DB_PATH", "results.db")
+        s = Store(db_path)
+        rows = s.count()
+        print(f"{PASS}  Database OK: {db_path} ({rows} records)")
+        return True
+    except Exception as exc:
+        print(f"{FAIL}  Database error: {exc}")
+        return False
+
+
 if __name__ == "__main__":
     print("=" * 52)
-    print("  ET Screener Bot — Health Check")
+    print("  MC Screener Bot — Health Check")
     print("=" * 52)
 
     check_fonts()
     api_ok, sample = check_api()
     card_path = check_card(sample)
+    check_db()
     tg_ok = check_telegram(card_path)
 
     print("\n" + "=" * 52)

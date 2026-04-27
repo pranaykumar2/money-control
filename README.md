@@ -1,34 +1,41 @@
-# ET Screener Results — Telegram Alert Bot
+# MC Screener Bot — Telegram Earnings Alert Bot
 
-A cross-platform automated Python bot that polls the Economic Times Screener API
-for newly declared quarterly results, renders a professional alert card, and
-delivers it to a Telegram channel.
+A production-grade Python bot that polls the **MoneyControl Rapid Results API**
+for newly declared quarterly earnings, renders a professional alert card image,
+and delivers it to a Telegram channel in real-time.
 
 ---
 
-## Requirements
+## Features
 
-- Works on **Windows, macOS, Linux** and **Android via Termux**
-- Python 3.10+
+- **Real-time polling** at configurable intervals for new and updated results
+- **Professional card images** rendered via Pillow (Inter font, 2400px canvas)
+- **SQLite persistence** with WAL mode for concurrent read/write safety
+- **Circuit breaker** — pauses Telegram sends after repeated failures
+- **Auto-purge** — daily cleanup of old records to keep the DB bounded
+- **Graceful shutdown** — proper SIGTERM/SIGINT handling for Docker/systemd
+- **Cross-platform** — works on Windows, macOS, Linux, and Android (Termux)
 
 ---
 
 ## Project Structure
 
 ```
-et-screener-bot/
-├── main.py                   # Entry point and scheduler
-├── healthcheck.py            # Run before starting to verify all systems
+mc-screener-bot/
+├── main.py                   # Entry point, scheduler, signal handling
+├── config.py                 # Centralised config validation (fail-fast)
+├── healthcheck.py            # Pre-flight verification of all systems
 ├── api/
-│   └── fetcher.py            # ET Screener API polling + pagination + retry
+│   └── fetcher.py            # MoneyControl API client (persistent connection)
 ├── db/
-│   └── store.py              # SQLite persistence (thread-safe)
+│   └── store.py              # SQLite persistence (WAL mode, auto-purge)
 ├── renderer/
 │   └── card.py               # Pillow card image generator
 ├── telegram/
-│   └── sender.py             # Telegram Bot API delivery
-├── assets/                   # Auto-populated with font files on first run
+│   └── sender.py             # Telegram Bot API (circuit breaker + throttle)
+├── assets/                   # Inter font files
 ├── cache/                    # Generated card images (auto-created)
+├── .env                      # Your configuration (not committed)
 ├── .env.example              # Config template
 ├── requirements.txt
 └── README.md
@@ -36,34 +43,41 @@ et-screener-bot/
 
 ---
 
-## Setup on PC (Windows / Linux / macOS)
+## Quick Start
 
-**1. Clone or download the repository:**
+### 1. Clone the repository
 ```bash
 git clone <repo-url>
-cd et-screener-bot
+cd mc-screener-bot
 ```
 
-**2. Install dependencies:**
+### 2. Create a virtual environment
+```bash
+python -m venv venv
+source venv/bin/activate  # Linux/macOS
+# or
+.\venv\Scripts\activate   # Windows
+```
+
+### 3. Install dependencies
 ```bash
 pip install -r requirements.txt
 ```
 
-**3. Configure your environment:**
+### 4. Configure
 ```bash
 cp .env.example .env
 ```
 Edit `.env` and set your `BOT_TOKEN` and `CHAT_ID`.
 
-**4. Run the healthcheck first:**
+### 5. Run the healthcheck
 ```bash
 python healthcheck.py
 ```
-This verifies the API is reachable, renders a sample card, and optionally
-sends it to your Telegram channel so you can confirm everything looks right
-before starting the bot.
+This verifies the API, renders a sample card, and optionally sends it to
+your Telegram channel.
 
-**5. Start the bot:**
+### 6. Start the bot
 ```bash
 python main.py
 ```
@@ -72,58 +86,35 @@ python main.py
 
 ## Setup on Android (Termux)
 
-**1. Install Termux** from [F-Droid](https://f-droid.org/packages/com.termux/).
-   > Do NOT use the Play Store version — it is outdated and unsupported.
+1. Install **Termux** from [F-Droid](https://f-droid.org/packages/com.termux/)
+   > Do NOT use the Play Store version — it is outdated.
 
-**2. Update packages and install dependencies:**
-```bash
-pkg update && pkg upgrade
-pkg install python python-pip libjpeg-turbo freetype nano git
-```
+2. Install system packages:
+   ```bash
+   pkg update && pkg upgrade
+   pkg install python python-pip libjpeg-turbo freetype git
+   ```
 
-**3. Clone or copy the project into Termux:**
-```bash
-# Option A: clone from git
-git clone <repo-url>
-cd et-screener-bot
+3. Clone and set up the project:
+   ```bash
+   git clone <repo-url>
+   cd mc-screener-bot
+   pip install -r requirements.txt
+   cp .env.example .env
+   nano .env  # Fill in BOT_TOKEN and CHAT_ID
+   ```
 
-# Option B: if files are in your phone storage
-termux-setup-storage
-cp -r /sdcard/et-screener-bot ~/et-screener-bot
-cd ~/et-screener-bot
-```
+4. Run:
+   ```bash
+   python healthcheck.py  # Verify first
+   python main.py          # Start the bot
+   ```
 
-**4. Install Python packages:**
-```bash
-pip install -r requirements.txt
-```
-
-**5. Configure:**
-```bash
-cp .env.example .env
-nano .env   # Fill in BOT_TOKEN and CHAT_ID, then Ctrl+X to save
-```
-
-**6. Run the healthcheck:**
-```bash
-python healthcheck.py
-```
-
-**7. Start the bot:**
-```bash
-python main.py
-```
-
-**8. (Optional) Keep it running in the background:**
-```bash
-# Prevent Termux from being killed when the screen turns off
-termux-wake-lock
-
-# Run in background with nohup
-nohup python main.py &
-
-# Or use a Termux session — swipe right in the app for session management
-```
+5. Keep running in background:
+   ```bash
+   termux-wake-lock
+   nohup python main.py &
+   ```
 
 ---
 
@@ -132,20 +123,21 @@ nohup python main.py &
 | Key | Default | Description |
 |---|---|---|
 | `BOT_TOKEN` | *(required)* | Telegram bot token from @BotFather |
-| `CHAT_ID` | *(required)* | Channel username (`@channel`) or numeric group ID |
-| `POLL_INTERVAL_A` | `300` | Seconds between new-result checks |
-| `POLL_INTERVAL_B` | `900` | Seconds between update-diff checks |
-| `FILTER_TYPE` | `index` | ET Screener API filter type |
-| `FILTER_VALUE` | `[]` | JSON array of filter values (`[]` = all results) |
+| `CHAT_ID` | *(required)* | Channel ID (e.g. `-1001234567890`) or username (`@channel`) |
+| `POLL_INTERVAL_A` | `300` | Seconds between new-result checks (min: 30) |
+| `POLL_INTERVAL_B` | `900` | Seconds between update-diff checks (min: 60) |
+| `DB_PATH` | `results.db` | Path to the SQLite database file |
+| `PURGE_DAYS` | `90` | Auto-delete records older than this many days (min: 7) |
 
 ---
 
 ## Notes
 
-- Fonts (Inter) are downloaded automatically on first run into `assets/`.
-  If the download fails (e.g. no internet), a bitmap fallback font is used.
-- Logs are written to `bot.log` (rotating, max 5 MB × 2 files).
-- Results are persisted in `results.db` (SQLite). Delete this file to reset
-  the bot's memory and re-send all current results.
-- Card images are cached in `cache/`. You can safely delete this folder at
-  any time — cards are regenerated as needed.
+- **Fonts**: Inter font files should be placed in `assets/`. The healthcheck
+  verifies they are present.
+- **Logs**: Written to `bot.log` (rotating, max 5 MB × 2 files) and stdout.
+- **Database**: Results are persisted in SQLite with WAL journal mode. Delete
+  `results.db` to reset and re-send all current results.
+- **Card cache**: Images in `cache/` can be safely deleted at any time.
+- **Circuit breaker**: If Telegram is unreachable for 5 consecutive sends, the
+  bot pauses delivery for 5 minutes then retries automatically.

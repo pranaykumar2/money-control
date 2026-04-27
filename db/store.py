@@ -1,8 +1,21 @@
+"""
+db/store.py — Thread-safe SQLite persistence layer.
+
+Features:
+  - WAL journal mode for concurrent read/write safety
+  - Upsert with ON CONFLICT for idempotent saves
+  - Auto-purge of records older than N days
+  - Index on fetchDate for efficient purge queries
+"""
+
 import sqlite3
 import json
+import logging
 import threading
 import datetime
-from typing import Dict, Any, Optional, List, Tuple
+from typing import Dict, Any, Optional
+
+logger = logging.getLogger(__name__)
 
 
 class Store:
@@ -14,6 +27,10 @@ class Store:
     def _init_db(self):
         with self._lock:
             with sqlite3.connect(self.db_path) as conn:
+                # WAL mode — readers never block writers (critical for
+                # concurrent scheduler threads)
+                conn.execute("PRAGMA journal_mode=WAL")
+
                 conn.execute('''
                     CREATE TABLE IF NOT EXISTS results (
                         assetId      TEXT,
@@ -25,11 +42,19 @@ class Store:
                         PRIMARY KEY (assetId, quarterName, fetchDate)
                     )
                 ''')
+
+                # Index for efficient purge and date lookups
+                conn.execute('''
+                    CREATE INDEX IF NOT EXISTS idx_results_fetch_date
+                    ON results (fetchDate)
+                ''')
+
                 # Migrate older DB that lacks the fetchDate column
                 try:
                     conn.execute("ALTER TABLE results ADD COLUMN fetchDate TEXT DEFAULT ''")
                 except Exception:
                     pass  # Column already exists — fine
+
                 conn.commit()
 
     # ── Read ──────────────────────────────────────────────────────────────────
@@ -62,45 +87,6 @@ class Store:
                     ).fetchone()
                 return json.loads(row[0]) if row else None
 
-    def get_all_results(self) -> Dict[Tuple[str, str, str], Dict[str, Any]]:
-        """Returns all results keyed by (assetId, quarterName, fetchDate)."""
-        with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
-                rows = conn.execute(
-                    "SELECT assetId, quarterName, fetchDate, raw_data FROM results"
-                ).fetchall()
-                return {(r[0], r[1], r[2]): json.loads(r[3]) for r in rows}
-
-    def get_all_asset_ids(self) -> List[Tuple[str, str]]:
-        """Returns all distinct (assetId, quarterName) pairs."""
-        with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
-                rows = conn.execute(
-                    "SELECT DISTINCT assetId, quarterName FROM results"
-                ).fetchall()
-                return [(r[0], r[1]) for r in rows]
-
-    def was_date_fetched(self, fetch_date: datetime.date) -> bool:
-        """Returns True if ANY result was already stored for this date."""
-        date_str = str(fetch_date)
-        with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
-                row = conn.execute(
-                    "SELECT 1 FROM results WHERE fetchDate=? LIMIT 1",
-                    (date_str,),
-                ).fetchone()
-                return row is not None
-
-    def count_for_date(self, fetch_date: datetime.date) -> int:
-        """Returns how many results are stored for a given date."""
-        date_str = str(fetch_date)
-        with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
-                return conn.execute(
-                    "SELECT COUNT(*) FROM results WHERE fetchDate=?",
-                    (date_str,),
-                ).fetchone()[0]
-
     # ── Write ─────────────────────────────────────────────────────────────────
 
     def save_result(
@@ -127,7 +113,25 @@ class Store:
                 )
                 conn.commit()
 
-    # ── Misc ──────────────────────────────────────────────────────────────────
+    # ── Maintenance ───────────────────────────────────────────────────────────
+
+    def purge_old(self, keep_days: int = 90) -> int:
+        """
+        Delete records with fetchDate older than `keep_days` days ago.
+        Returns the number of rows deleted.
+        """
+        cutoff = str(datetime.date.today() - datetime.timedelta(days=keep_days))
+        with self._lock:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.execute(
+                    "DELETE FROM results WHERE fetchDate < ? AND fetchDate != ''",
+                    (cutoff,),
+                )
+                deleted = cursor.rowcount
+                if deleted > 0:
+                    conn.execute("PRAGMA optimize")
+                conn.commit()
+                return deleted
 
     def count(self) -> int:
         """Total rows stored."""

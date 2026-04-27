@@ -6,11 +6,15 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+money-control/
 
 # Project specifics
 cache/
 results.db
+*.db-wal
+*.db-shm
 bot.log
+bot.log.*
 
 # Python
 __pycache__/

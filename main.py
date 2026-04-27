@@ -1,23 +1,40 @@
+"""
+main.py — MC Screener Bot entry point.
+
+Polls the MoneyControl Rapid Results API at two intervals:
+  A) Check for NEW results     (default: every 5 min)
+  B) Check for UPDATED results (default: every 15 min)
+
+Renders professional card images via Pillow and delivers them
+to a Telegram channel.
+"""
+
 import os
-import sys
+import signal
 import time
 import logging
-import json
-import datetime
 from logging.handlers import RotatingFileHandler
-from dotenv import load_dotenv
 from apscheduler.schedulers.background import BackgroundScheduler
 
+from config import (
+    BOT_TOKEN, CHAT_ID,
+    POLL_INTERVAL_A, POLL_INTERVAL_B,
+    DB_PATH, PURGE_DAYS,
+)
 from api.fetcher import fetch_latest_results, today
+from api import fetcher as _fetcher_mod
 from db.store import Store
 from telegram.sender import TelegramSender
 from renderer.card import generate_result_card
+
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 def _setup_logging():
     fmt = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
     handlers = [
-        RotatingFileHandler("bot.log", maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8"),
+        RotatingFileHandler(
+            "bot.log", maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8",
+        ),
         logging.StreamHandler(),
     ]
     logging.basicConfig(level=logging.INFO, format=fmt, handlers=handlers)
@@ -25,97 +42,57 @@ def _setup_logging():
 _setup_logging()
 logger = logging.getLogger(__name__)
 
-# ── Config ────────────────────────────────────────────────────────────────────
-load_dotenv()
-
-BOT_TOKEN    = os.getenv("BOT_TOKEN", "")
-CHAT_ID      = os.getenv("CHAT_ID", "")
-POLL_INT_A   = int(os.getenv("POLL_INTERVAL_A", "300"))
-POLL_INT_B   = int(os.getenv("POLL_INTERVAL_B", "900"))
-FILTER_TYPE  = os.getenv("FILTER_TYPE", "index")
-FILTER_VALUE = json.loads(os.getenv("FILTER_VALUE", "[]"))
 
 # ── Globals ───────────────────────────────────────────────────────────────────
-store  = Store("results.db")
+store  = Store(DB_PATH)
 sender = TelegramSender(BOT_TOKEN, CHAT_ID) if BOT_TOKEN and CHAT_ID else None
 os.makedirs("cache", exist_ok=True)
 
-
-# ═════════════════════════════════════════════════════════════════════════════
-# DATE PROMPT
-# ═════════════════════════════════════════════════════════════════════════════
-
-def _prompt_start_date() -> datetime.date:
-    """
-    Ask the user for a start date (dd-mm-yyyy).
-    Press Enter to use today. Validates the input and rejects future dates.
-    """
-    print()
-    print("┌─────────────────────────────────────────────────┐")
-    print("│         ET Screener Bot — Date Selection        │")
-    print("├─────────────────────────────────────────────────┤")
-    print("│  Enter a start date to fetch historical data.   │")
-    print("│  Press ENTER to start from today.               │")
-    print("│  Format: dd-mm-yyyy  (e.g. 09-04-2026)         │")
-    print("└─────────────────────────────────────────────────┘")
-
-    while True:
-        try:
-            raw = input("  Start date: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            sys.exit(0)
-
-        if not raw:
-            chosen = today()
-            print(f"  → Using today: {chosen.strftime('%d %b %Y')}\n")
-            return chosen
-
-        try:
-            chosen = datetime.datetime.strptime(raw, "%d-%m-%Y").date()
-        except ValueError:
-            print("  ✗  Invalid format. Please use dd-mm-yyyy (e.g. 09-04-2026)")
-            continue
-
-        if chosen > today():
-            print(f"  ✗  {chosen} is in the future. Please enter today or a past date.")
-            continue
-
-        print(f"  → Start date set to: {chosen.strftime('%d %b %Y')}\n")
-        return chosen
+# Scheduler reference — set in main(), used by signal handler
+_scheduler: BackgroundScheduler | None = None
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# CORE PROCESSING  (shared by catchup + live modes)
+# CORE PROCESSING
 # ═════════════════════════════════════════════════════════════════════════════
 
 def _has_changed(old: dict, new: dict) -> bool:
-    for field in ("marketCap", "pe", "eps"):
+    """Detect meaningful changes between stored and fresh data."""
+    # Compare LTP and change%
+    for field in ("ltp", "changeP"):
         if old.get(field) != new.get(field):
             return True
-    for key in ("salesData", "netProfitData"):
-        old_d = old.get(key) or {}
-        new_d = new.get(key) or {}
-        if old_d.get("activeQuarter") != new_d.get("activeQuarter"):
+
+    # Compare quarterData arrays (financial metrics)
+    old_qd = old.get("quarterData") or []
+    new_qd = new.get("quarterData") or []
+    if len(old_qd) != len(new_qd):
+        return True
+    for old_row, new_row in zip(old_qd, new_qd):
+        if old_row != new_row:
             return True
-        if old_d.get("growth") != new_d.get("growth"):
-            return True
+
     return False
 
 
 def _build_fallback_text(data: dict, is_update: bool = False) -> str:
+    """Build a plain-text Telegram fallback when card rendering fails."""
     prefix     = "UPDATED RESULT" if is_update else "NEW RESULT"
-    name       = data.get("assetName", "Unknown")
-    qtr        = data.get("quarterName", "N/A")
-    sales_d    = data.get("salesData") or {}
-    growth     = sales_d.get("growth")
+    name       = data.get("stockName", "Unknown")
+    table_hdr  = data.get("tableHeader", [])
+    qtr        = table_hdr[0] if table_hdr else "N/A"
+
+    quarter_data = data.get("quarterData", [])
     metric_str = "Metrics updated."
-    if growth not in (None, "", "NA"):
+    # Try to extract revenue growth
+    if quarter_data and len(quarter_data) > 0 and len(quarter_data[0]) > 3:
+        growth = quarter_data[0][3]
         try:
-            g = float(growth)
-            metric_str = f"Sales Growth: {'+' if g >= 0 else ''}{g:.2f}% YoY"
-        except Exception:
+            g = float(str(growth).replace(",", ""))
+            metric_str = f"Revenue Growth: {'+' if g >= 0 else ''}{g:.2f}% YoY"
+        except (ValueError, TypeError):
             pass
+
     return f"<b>{prefix}</b>\n<b>{name}</b>\nQuarter: {qtr}\n{metric_str}"
 
 
@@ -141,27 +118,30 @@ def _render_and_send(res: dict, is_update: bool, asset_id: str):
         logger.info(f"No Telegram sender — card saved to {img_path}")
 
 
-def _process_single(res: dict, check_updates: bool, for_date: datetime.date):
+def _process_single(res: dict, check_updates: bool):
     """
-    Handle one result dict for a specific date.
-      check_updates=False → new-result pass (send if not seen before for this date)
+    Handle one result dict.
+      check_updates=False → new-result pass (send if not seen before)
       check_updates=True  → update-diff pass (send if metrics changed)
     """
-    asset_id = res.get("assetId")
-    qtr      = res.get("quarterName")
-    name     = res.get("assetName", asset_id)
+    asset_id = res.get("scID")
+    table_hdr = res.get("tableHeader", [])
+    qtr       = table_hdr[0] if table_hdr else "N/A"
+    name      = res.get("stockName", asset_id)
 
     if not asset_id or not qtr:
         return
 
-    old = store.get_result(asset_id, qtr, fetch_date=for_date)
+    # Use today as the fetch date for deduplication
+    fetch_date = today()
+    old = store.get_result(asset_id, qtr, fetch_date=fetch_date)
 
     if old is None:
         if check_updates:
             return
         logger.info(f"  [NEW] {name} ({qtr})")
         _render_and_send(res, is_update=False, asset_id=asset_id)
-        store.save_result(asset_id, qtr, res, fetch_date=for_date)
+        store.save_result(asset_id, qtr, res, fetch_date=fetch_date)
 
     else:
         if not check_updates:
@@ -169,103 +149,65 @@ def _process_single(res: dict, check_updates: bool, for_date: datetime.date):
         if _has_changed(old, res):
             logger.info(f"  [UPDATED] {name} ({qtr})")
             _render_and_send(res, is_update=True, asset_id=asset_id)
-            store.save_result(asset_id, qtr, res, fetch_date=for_date)
+            store.save_result(asset_id, qtr, res, fetch_date=fetch_date)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# CATCHUP MODE
-# ═════════════════════════════════════════════════════════════════════════════
-
-def _catchup(start_date: datetime.date):
-    """
-    Sequentially fetch and send results for every date from start_date → yesterday.
-    Skips dates that were already fully fetched (idempotent on re-run).
-    """
-    end_date  = today() - datetime.timedelta(days=1)
-    cur       = start_date
-    date_count = (end_date - start_date).days + 1
-
-    if date_count <= 0:
-        return  # start_date is today — nothing to catch up
-
-    logger.info("=" * 56)
-    logger.info(f"CATCHUP MODE: {start_date} → {end_date} ({date_count} day(s))")
-    logger.info("=" * 56)
-
-
-    day_num = 0
-    while cur <= end_date:
-        day_num += 1
-        date_label = cur.strftime("%d %b %Y (%A)")
-
-        # Skip if we already processed this date in a previous run
-        if store.was_date_fetched(cur):
-            existing = store.count_for_date(cur)
-            logger.info(f"[{day_num}/{date_count}] {date_label} — already fetched ({existing} records), skipping.")
-            cur += datetime.timedelta(days=1)
-            continue
-
-        logger.info(f"[{day_num}/{date_count}] Fetching {date_label} ...")
-
-        results = fetch_latest_results(
-            page_size=50,
-            filter_type=FILTER_TYPE,
-            filter_value=FILTER_VALUE,
-            paginate=True,
-            for_date=cur,
-        )
-
-        if not results:
-            logger.info(f"  No results for {date_label} (market holiday / weekend / no declarations).")
-            # Write a sentinel so we don't re-fetch this date on the next run.
-            # We store a dummy row keyed to a special marker.
-            store.save_result("__no_data__", "__no_data__", {"date": str(cur)}, fetch_date=cur)
-            cur += datetime.timedelta(days=1)
-            continue
-
-        logger.info(f"  {len(results)} result(s) found.")
-        for res in results:
-            _process_single(res, check_updates=False, for_date=cur)
-
-        # Small courtesy delay between days so we don't hammer the API
-        time.sleep(1.5)
-        cur += datetime.timedelta(days=1)
-
-    logger.info("Catchup complete.")
-
-
-# ═════════════════════════════════════════════════════════════════════════════
-# LIVE WATCH MODE  (scheduled polling — same as before)
+# SCHEDULED JOBS
 # ═════════════════════════════════════════════════════════════════════════════
 
 def poll_new_results():
-    target = today()
-    logger.info(f"--- Polling new results for {target} ---")
-    results = fetch_latest_results(
-        page_size=10,
-        filter_type=FILTER_TYPE,
-        filter_value=FILTER_VALUE,
-        paginate=False,
-        for_date=target,
-    )
+    """Fetch latest page and send any results not yet seen today."""
+    logger.info("--- Polling new results ---")
+    try:
+        results = fetch_latest_results(limit=9, paginate=False)
+    except Exception as exc:
+        logger.error(f"Fetch failed: {exc}")
+        return
     logger.info(f"API returned {len(results)} result(s).")
     for res in results:
-        _process_single(res, check_updates=False, for_date=target)
+        _process_single(res, check_updates=False)
 
 
 def poll_updated_results():
-    target = today()
-    logger.info(f"--- Checking for updated results on {target} ---")
-    results = fetch_latest_results(
-        page_size=50,
-        filter_type=FILTER_TYPE,
-        filter_value=FILTER_VALUE,
-        paginate=True,
-        for_date=target,
-    )
+    """Fetch all results and diff against stored copies."""
+    logger.info("--- Checking for updated results ---")
+    try:
+        results = fetch_latest_results(limit=50, paginate=True)
+    except Exception as exc:
+        logger.error(f"Fetch failed: {exc}")
+        return
     logger.info(f"API returned {len(results)} result(s) for diff check.")
     for res in results:
-        _process_single(res, check_updates=True, for_date=target)
+        _process_single(res, check_updates=True)
+
+
+def daily_purge():
+    """Delete records older than PURGE_DAYS to keep the DB bounded."""
+    deleted = store.purge_old(keep_days=PURGE_DAYS)
+    if deleted:
+        logger.info(f"Purged {deleted} old record(s) (>{PURGE_DAYS} days).")
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# SHUTDOWN
+# ═════════════════════════════════════════════════════════════════════════════
+
+def _shutdown(signum=None, frame=None):
+    """Graceful shutdown — called by signal handler or KeyboardInterrupt."""
+    sig_name = signal.Signals(signum).name if signum else "KeyboardInterrupt"
+    logger.info(f"Received {sig_name} — shutting down...")
+
+    if _scheduler:
+        _scheduler.shutdown(wait=False)
+
+    _fetcher_mod.close()
+
+    if sender:
+        sender.close()
+
+    logger.info("Bot stopped.")
+    raise SystemExit(0)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -273,13 +215,20 @@ def poll_updated_results():
 # ═════════════════════════════════════════════════════════════════════════════
 
 def main():
+    global _scheduler
+
     # ── Startup banner ────────────────────────────────────────────────────
     logger.info("=" * 56)
-    logger.info("ET Screener Bot starting up")
-    logger.info(f"  Poll interval A (new):     {POLL_INT_A}s")
-    logger.info(f"  Poll interval B (updates): {POLL_INT_B}s")
+    logger.info("MC Screener Bot starting up")
+    logger.info(f"  Poll interval A (new):     {POLL_INTERVAL_A}s")
+    logger.info(f"  Poll interval B (updates): {POLL_INTERVAL_B}s")
+    logger.info(f"  DB purge threshold:        {PURGE_DAYS} days")
     logger.info(f"  Records in DB:             {store.count()}")
     logger.info("=" * 56)
+
+    # ── Signal handlers (SIGTERM for Docker/systemd, SIGINT for Ctrl+C) ──
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT,  _shutdown)
 
     # ── Telegram health check ─────────────────────────────────────────────
     if not BOT_TOKEN or not CHAT_ID:
@@ -290,33 +239,32 @@ def main():
         else:
             logger.error("Telegram health check FAILED. Check BOT_TOKEN and CHAT_ID in .env")
 
-    # ── Date prompt ───────────────────────────────────────────────────────
-    start_date = _prompt_start_date()
-
-    # ── Catchup mode (if start_date is before today) ──────────────────────
-    if start_date < today():
-        _catchup(start_date)
-
-    # ── Live watch mode ───────────────────────────────────────────────────
+    # ── Scheduler ─────────────────────────────────────────────────────────
+    _scheduler = BackgroundScheduler(daemon=True)
+    _scheduler.add_job(
+        poll_new_results, "interval",
+        seconds=POLL_INTERVAL_A, max_instances=1, id="poll_new",
+    )
+    _scheduler.add_job(
+        poll_updated_results, "interval",
+        seconds=POLL_INTERVAL_B, max_instances=1, id="poll_updates",
+    )
+    _scheduler.add_job(
+        daily_purge, "cron",
+        hour=3, minute=0, id="daily_purge",
+    )
+    _scheduler.start()
     logger.info("Entering live watch mode...")
 
-    scheduler = BackgroundScheduler(daemon=True)
-    scheduler.add_job(poll_new_results,     "interval", seconds=POLL_INT_A, max_instances=1, id="poll_new")
-    scheduler.add_job(poll_updated_results, "interval", seconds=POLL_INT_B, max_instances=1, id="poll_updates")
-    scheduler.start()
-
-    # Run once immediately so today's results appear right away
+    # Run once immediately so results appear right away
     poll_new_results()
 
+    # Block until signal
     try:
         while True:
             time.sleep(1)
     except (KeyboardInterrupt, SystemExit):
-        logger.info("Shutting down...")
-        scheduler.shutdown(wait=False)
-        if sender:
-            sender.close()
-        logger.info("Bot stopped.")
+        _shutdown()
 
 
 if __name__ == "__main__":
